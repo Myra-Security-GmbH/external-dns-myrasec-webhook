@@ -13,6 +13,28 @@ import (
 	"sigs.k8s.io/external-dns/endpoint"
 )
 
+// dnsRecordsPageSize is a variable so that tests can use a small page size.
+var dnsRecordsPageSize = 1000
+
+// listAllDNSRecords returns all DNS records of the domain. Without the page
+// parameters, the MyraSec API returns only the first 50 records.
+func (p *MyraSecDNSProvider) listAllDNSRecords(domainID int) ([]myrasec.DNSRecord, error) {
+	var allRecords []myrasec.DNSRecord
+	for page := 1; ; page++ {
+		records, err := p.apiClient.ListDNSRecords(domainID, map[string]string{
+			myrasec.ParamPage:     strconv.Itoa(page),
+			myrasec.ParamPageSize: strconv.Itoa(dnsRecordsPageSize),
+		})
+		if err != nil {
+			return nil, err
+		}
+		allRecords = append(allRecords, records...)
+		if len(records) < dnsRecordsPageSize {
+			return allRecords, nil
+		}
+	}
+}
+
 func (p *MyraSecDNSProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 	p.logger.Debug("Attempting to list domains (Records)")
 
@@ -26,7 +48,7 @@ func (p *MyraSecDNSProvider) Records(ctx context.Context) ([]*endpoint.Endpoint,
 		zap.String("domain_name", selectedDomain.Name),
 		zap.Int("domain_id", selectedDomain.ID))
 
-	dnsRecords, err := p.apiClient.ListDNSRecords(selectedDomain.ID, nil)
+	dnsRecords, err := p.listAllDNSRecords(selectedDomain.ID)
 	if err != nil {
 		p.logger.Error("Failed to list DNS records",
 			zap.String("domain", selectedDomain.Name),
@@ -171,7 +193,7 @@ func (p *MyraSecDNSProvider) processUpdateActions(oldEndpoints, newEndpoints []*
 	if err != nil {
 		return fmt.Errorf("invalid domain ID: %w", err)
 	}
-	allRecords, err := p.apiClient.ListDNSRecords(domainID, nil)
+	allRecords, err := p.listAllDNSRecords(domainID)
 	if err != nil {
 		return fmt.Errorf("failed to list DNS records for update: %w", err)
 	}
@@ -271,7 +293,7 @@ func (p *MyraSecDNSProvider) processDeleteActions(endpoints []*endpoint.Endpoint
 	if err != nil {
 		return fmt.Errorf("invalid domain ID: %w", err)
 	}
-	allRecords, err := p.apiClient.ListDNSRecords(domainID, nil)
+	allRecords, err := p.listAllDNSRecords(domainID)
 	if err != nil {
 		return fmt.Errorf("failed to list DNS records for deletion: %w", err)
 	}
