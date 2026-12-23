@@ -295,41 +295,59 @@ func (p *MyraSecDNSProvider) processUpdateActions(domain myrasec.Domain, oldEndp
 			desired[p.formatRecordValue(target, newEp.RecordType)] = struct{}{}
 		}
 
-		// 1. Update TTLs and modified values
-		for val, rec := range current {
-			if _, shouldExist := desired[val]; shouldExist {
-				if rec.TTL != ttl || rec.Active == p.disableProtection || rec.Name != dnsName {
-					rec.TTL = ttl
-					rec.Active = !p.disableProtection
-					rec.Name = dnsName
-					if _, err := p.apiClient.UpdateDNSRecord(rec, domain.ID); err != nil {
-						p.logger.Error("Failed to update record", zap.String("dnsName", dnsName), zap.String("value", val), zap.Error(err))
-						continue
-					}
-					p.logger.Info("Updated record", zap.String("dnsName", dnsName), zap.String("value", val), zap.Int("ttl", ttl), zap.Bool("active", !p.disableProtection))
-				}
-				delete(desired, val) // Mark as processed so it's not created again later
-			} else {
-				err := p.deleteDNSRecord(domain, rec)
-				if err != nil {
-					p.logger.Error("Failed to delete record during update",
-						zap.String("dnsName", rec.Name),
-						zap.String("type", rec.RecordType),
-						zap.String("value", rec.Value),
-						zap.Error(err))
-					continue
-				}
-				p.logger.Info("Deleted record", zap.String("dnsName", dnsName), zap.String("type", rec.RecordType), zap.String("value", val))
-			}
-		}
-
-		// 2. Create any missing records
+		// 1. Create any missing records
+		createFailed := false
 		for val := range desired {
+			if _, exists := current[val]; exists {
+				continue
+			}
 			if err := p.createDNSRecord(domain, dnsName, newEp.RecordType, val, ttl); err != nil {
 				p.logger.Error("Failed to create record during update", zap.String("dnsName", dnsName), zap.String("value", val), zap.Error(err))
+				createFailed = true
 				continue
 			}
 			p.logger.Info("Created missing record during update", zap.String("dnsName", dnsName), zap.String("value", val))
+		}
+
+		// 2. Update TTLs and modified values of records that stay
+		for val, rec := range current {
+			if _, shouldExist := desired[val]; !shouldExist {
+				continue
+			}
+			if rec.TTL != ttl || rec.Active == p.disableProtection || rec.Name != dnsName {
+				rec.TTL = ttl
+				rec.Active = !p.disableProtection
+				rec.Name = dnsName
+				if _, err := p.apiClient.UpdateDNSRecord(rec, domain.ID); err != nil {
+					p.logger.Error("Failed to update record", zap.String("dnsName", dnsName), zap.String("value", val), zap.Error(err))
+					continue
+				}
+				p.logger.Info("Updated record", zap.String("dnsName", dnsName), zap.String("value", val), zap.Int("ttl", ttl), zap.Bool("active", !p.disableProtection))
+			}
+		}
+
+		// 3. Delete obsolete records, unless a replacement could not be
+		// created. Keeping stale values is safer than leaving the name with
+		// fewer (or no) records; the next sync retries the update.
+		if createFailed {
+			p.logger.Warn("Skipping deletion of obsolete records: not all new records could be created",
+				zap.String("dnsName", dnsName),
+				zap.String("type", newEp.RecordType))
+			continue
+		}
+		for val, rec := range current {
+			if _, shouldExist := desired[val]; shouldExist {
+				continue
+			}
+			if err := p.deleteDNSRecord(domain, rec); err != nil {
+				p.logger.Error("Failed to delete record during update",
+					zap.String("dnsName", rec.Name),
+					zap.String("type", rec.RecordType),
+					zap.String("value", rec.Value),
+					zap.Error(err))
+				continue
+			}
+			p.logger.Info("Deleted record", zap.String("dnsName", dnsName), zap.String("type", rec.RecordType), zap.String("value", val))
 		}
 	}
 	return nil

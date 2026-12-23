@@ -2,6 +2,7 @@ package myrasecprovider
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -153,4 +154,115 @@ func TestRecordsSingleValueUnchanged(t *testing.T) {
 	require.Len(t, aEndpoints, 1)
 	assert.Equal(t, endpoint.Targets{"10.100.0.1"}, aEndpoints[0].Targets)
 	assert.Equal(t, endpoint.TTL(600), aEndpoints[0].RecordTTL)
+}
+
+// recordCall is one create or delete call seen by the mock client, in order.
+type recordCall struct {
+	action string
+	value  string
+}
+
+// newUpdateTestProvider returns a provider whose mock client serves the given
+// existing records and logs every create and delete call into calls, in order.
+func newUpdateTestProvider(t *testing.T, existing []myrasec.DNSRecord, failCreate map[string]bool) (*MyraSecDNSProvider, *MockMyraSecClient, *[]recordCall) {
+	t.Helper()
+	mockClient := new(MockMyraSecClient)
+	calls := &[]recordCall{}
+
+	record := func(action string) func(mock.Arguments) {
+		return func(args mock.Arguments) {
+			*calls = append(*calls, recordCall{action: action, value: args.Get(0).(*myrasec.DNSRecord).Value})
+		}
+	}
+	shouldFail := func(r *myrasec.DNSRecord) bool { return failCreate[r.Value] }
+
+	mockClient.On("ListDNSRecords", 123, mock.Anything).Return(existing, nil)
+	mockClient.On("CreateDNSRecord", mock.MatchedBy(shouldFail), 123).
+		Run(record("create")).Return((*myrasec.DNSRecord)(nil), errors.New("api error"))
+	mockClient.On("CreateDNSRecord", mock.MatchedBy(func(r *myrasec.DNSRecord) bool { return !shouldFail(r) }), 123).
+		Run(record("create")).Return(&myrasec.DNSRecord{}, nil)
+	mockClient.On("DeleteDNSRecord", mock.Anything, 123).
+		Run(record("delete")).Return(&myrasec.DNSRecord{}, nil)
+
+	return newTestProvider(mockClient, nil), mockClient, calls
+}
+
+func existingARecords(values ...string) []myrasec.DNSRecord {
+	records := []myrasec.DNSRecord{
+		{ID: 1, Name: "app.example.com", Value: testOwnerTXT, RecordType: "TXT", TTL: 300, Active: true},
+	}
+	for i, v := range values {
+		records = append(records, myrasec.DNSRecord{ID: 10 + i, Name: "app.example.com", Value: v, RecordType: "A", TTL: 300, Active: true})
+	}
+	return records
+}
+
+func callValues(calls []recordCall, action string) []string {
+	var values []string
+	for _, c := range calls {
+		if c.action == action {
+			values = append(values, c.value)
+		}
+	}
+	return values
+}
+
+// TestUpdateReplacesAllTargetsMakeBeforeBreak verifies that when the whole
+// target set of a name is replaced, every new record is created before any
+// old record is deleted, so the name never has zero records.
+func TestUpdateReplacesAllTargetsMakeBeforeBreak(t *testing.T) {
+	p, mockClient, calls := newUpdateTestProvider(t, existingARecords("1.1.1.1", "2.2.2.2"), nil)
+	domain := myrasec.Domain{ID: 123, Name: "example.com"}
+
+	oldEp := endpoint.NewEndpoint("app.example.com", "A", "1.1.1.1", "2.2.2.2")
+	newEp := endpoint.NewEndpoint("app.example.com", "A", "3.3.3.3", "4.4.4.4", "5.5.5.5")
+
+	err := p.processUpdateActions(domain, []*endpoint.Endpoint{oldEp}, []*endpoint.Endpoint{newEp})
+	require.NoError(t, err)
+
+	assert.ElementsMatch(t, []string{"3.3.3.3", "4.4.4.4", "5.5.5.5"}, callValues(*calls, "create"))
+	assert.ElementsMatch(t, []string{"1.1.1.1", "2.2.2.2"}, callValues(*calls, "delete"))
+
+	seenDelete := false
+	for _, c := range *calls {
+		if c.action == "delete" {
+			seenDelete = true
+		}
+		if c.action == "create" {
+			assert.False(t, seenDelete, "record %s created after a delete; name may have dropped to zero records", c.value)
+		}
+	}
+	mockClient.AssertNotCalled(t, "UpdateDNSRecord", mock.Anything, mock.Anything)
+}
+
+// TestUpdatePartialOverlapKeepsSharedTargets verifies that targets present in
+// both the old and new set are left untouched.
+func TestUpdatePartialOverlapKeepsSharedTargets(t *testing.T) {
+	p, mockClient, calls := newUpdateTestProvider(t, existingARecords("1.1.1.1", "2.2.2.2"), nil)
+	domain := myrasec.Domain{ID: 123, Name: "example.com"}
+
+	oldEp := endpoint.NewEndpoint("app.example.com", "A", "1.1.1.1", "2.2.2.2")
+	newEp := endpoint.NewEndpoint("app.example.com", "A", "2.2.2.2", "3.3.3.3")
+
+	err := p.processUpdateActions(domain, []*endpoint.Endpoint{oldEp}, []*endpoint.Endpoint{newEp})
+	require.NoError(t, err)
+
+	assert.Equal(t, []recordCall{{action: "create", value: "3.3.3.3"}, {action: "delete", value: "1.1.1.1"}}, *calls)
+	mockClient.AssertNotCalled(t, "UpdateDNSRecord", mock.Anything, mock.Anything)
+}
+
+// TestUpdateCreateFailureKeepsOldTargets verifies that obsolete records are
+// not deleted when a replacement record could not be created.
+func TestUpdateCreateFailureKeepsOldTargets(t *testing.T) {
+	p, _, calls := newUpdateTestProvider(t, existingARecords("1.1.1.1", "2.2.2.2"), map[string]bool{"4.4.4.4": true})
+	domain := myrasec.Domain{ID: 123, Name: "example.com"}
+
+	oldEp := endpoint.NewEndpoint("app.example.com", "A", "1.1.1.1", "2.2.2.2")
+	newEp := endpoint.NewEndpoint("app.example.com", "A", "3.3.3.3", "4.4.4.4")
+
+	err := p.processUpdateActions(domain, []*endpoint.Endpoint{oldEp}, []*endpoint.Endpoint{newEp})
+	require.NoError(t, err)
+
+	assert.ElementsMatch(t, []string{"3.3.3.3", "4.4.4.4"}, callValues(*calls, "create"))
+	assert.Empty(t, callValues(*calls, "delete"))
 }
